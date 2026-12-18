@@ -28,6 +28,7 @@ BLOCK=/dev/block/by-name/boot;
 IS_SLOT_DEVICE=0;
 RAMDISK_COMPRESSION=auto;
 PATCH_VBMETA_FLAG=auto;
+KERNEL_XZ_RECOMPRESS=gzip; # gzip (bootloader-safe) or none (raw Image)
 
 # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
 . tools/ak3-core.sh;
@@ -50,6 +51,92 @@ patch_fstab fstab.tuna /system ext4 options "noatime,barrier=1" "noatime,nodirat
 patch_fstab fstab.tuna /cache ext4 options "barrier=1" "barrier=0,nomblk_io_submit";
 patch_fstab fstab.tuna /data ext4 options "data=ordered" "nomblk_io_submit,data=writeback";
 append_file fstab.tuna "usbdisk" fstab;
+
+# decompress XZ-packed kernel (Image.xz-dtb / Image.xz) before repacking boot
+unpack_xz_kernel() {
+  local src is_dtb tmpdir out_base;
+  if [ -f "$AKHOME/Image.xz-dtb" ]; then
+    src="$AKHOME/Image.xz-dtb";
+    is_dtb=1;
+  elif [ -f "$AKHOME/Image.xz" ]; then
+    src="$AKHOME/Image.xz";
+    is_dtb=0;
+  else
+    return 0;
+  fi;
+
+  ui_print "Decompressing XZ kernel image...";
+  tmpdir="$AKHOME/xz_tmp";
+  rm -rf "$tmpdir";
+  mkdir -p "$tmpdir";
+  cd "$tmpdir";
+
+  if [ "$is_dtb" = "1" ]; then
+    if ! magiskboot split -n "$src" >&2 || [ ! -s kernel ]; then
+      cd "$AKHOME";
+      rm -rf "$tmpdir";
+      abort "Failed to split Image.xz-dtb. Aborting...";
+    fi;
+  else
+    cp -f "$src" kernel;
+  fi;
+
+  if ! magiskboot decompress kernel Image >&2 || [ ! -s Image ]; then
+    echo "magiskboot decompress failed, falling back to busybox xz..." >&2;
+    rm -f Image;
+    if ! xz -dc kernel > Image; then
+      rm -f Image;
+      if ! unxz -c kernel > Image; then
+        cd "$AKHOME";
+        rm -rf "$tmpdir";
+        abort "Failed to decompress XZ kernel. Aborting...";
+      fi;
+    fi;
+  fi;
+  if [ ! -s Image ]; then
+    cd "$AKHOME";
+    rm -rf "$tmpdir";
+    abort "Decompressed kernel image is empty. Aborting...";
+  fi;
+  rm -f kernel;
+
+  case "${KERNEL_XZ_RECOMPRESS:-gzip}" in
+    gzip|gz)
+      ui_print "Recompressing kernel as gzip for bootloader compatibility...";
+      if ! magiskboot compress=gzip Image Image.gz >&2 || [ ! -s Image.gz ]; then
+        rm -f Image.gz;
+        if ! gzip -9c Image > Image.gz; then
+          cd "$AKHOME";
+          rm -rf "$tmpdir";
+          abort "Failed to gzip kernel. Aborting...";
+        fi;
+      fi;
+      rm -f Image;
+      out_base="Image.gz";
+    ;;
+    none|raw)
+      out_base="Image";
+    ;;
+    *)
+      cd "$AKHOME";
+      rm -rf "$tmpdir";
+      abort "Unsupported KERNEL_XZ_RECOMPRESS=$KERNEL_XZ_RECOMPRESS. Aborting...";
+    ;;
+  esac;
+
+  if [ "$is_dtb" = "1" ] && [ -f kernel_dtb ]; then
+    cat "$out_base" kernel_dtb > "$AKHOME/${out_base}-dtb";
+    rm -f "$out_base" kernel_dtb;
+  else
+    mv -f "$out_base" "$AKHOME/$out_base";
+  fi;
+
+  rm -f "$src";
+  cd "$AKHOME";
+  rm -rf "$tmpdir";
+}
+
+unpack_xz_kernel;
 
 write_boot;
 
