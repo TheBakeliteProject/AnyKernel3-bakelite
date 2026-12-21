@@ -51,5 +51,56 @@ patch_fstab fstab.tuna /cache ext4 options "barrier=1" "barrier=0,nomblk_io_subm
 patch_fstab fstab.tuna /data ext4 options "data=ordered" "nomblk_io_submit,data=writeback";
 append_file fstab.tuna "usbdisk" fstab;
 
+# Ensure first-stage ramdisk fstab supports EROFS for logical partitions
+# (e.g. Samsung M32 boot.img ramdisk ships ext4-only fstab.mt6768/fstab.mt6769t)
+patch_erofs_fstab() {
+  local fstab tmp;
+  for fstab in "$RAMDISK"/fstab.* "$RAMDISK"/first_stage_ramdisk/fstab.*; do
+    [ -f "$fstab" ] || continue;
+    case "$(basename "$fstab")" in
+      *~|*.bak|*.tmp) continue ;;
+    esac;
+    tmp="$fstab.erofs.tmp";
+    awk '
+      { lines[NR] = $0 }
+      /^[ \t]*(system|system_ext|vendor|product|odm)[ \t]+\/(system|system_ext|vendor|product|odm)[ \t]+erofs[ \t]+/ {
+        has_erofs[$2] = 1
+      }
+      END {
+        added = 0
+        for (i = 1; i <= NR; i++) {
+          line = lines[i]
+          if (line ~ /^[ \t]*(system|system_ext|vendor|product|odm)[ \t]+\/(system|system_ext|vendor|product|odm)[ \t]+ext4[ \t]+/) {
+            split(line, f)
+            mp = f[2]
+            if (!has_erofs[mp]) {
+              erofs_line = line
+              sub(/[ \t]+ext4[ \t]+/, "\terofs\t", erofs_line)
+              gsub(/,barrier=[01]|barrier=[01],/, "", erofs_line)
+              print erofs_line
+              has_erofs[mp] = 1
+              added = 1
+            }
+          }
+          print line
+        }
+        if (added) exit 0
+        exit 2
+      }
+    ' "$fstab" > "$tmp";
+    case $? in
+      0)
+        ui_print "Added EROFS entries to $(basename "$fstab")";
+        mv -f "$tmp" "$fstab";
+      ;;
+      *)
+        rm -f "$tmp";
+      ;;
+    esac;
+  done;
+}
+
+patch_erofs_fstab;
+
 write_boot;
 
